@@ -7,6 +7,8 @@ import asyncio
 import logging
 import requests
 import time
+import json
+from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 from supabase import create_client, Client
@@ -38,7 +40,13 @@ def init_db():
     if os.path.exists(DB_PATH):
         os.remove(DB_PATH)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("CREATE TABLE IF NOT EXISTS listings (link TEXT PRIMARY KEY, title TEXT, first_seen TEXT, last_checked TEXT)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS listings (
+            link TEXT PRIMARY KEY, title TEXT, first_seen TEXT, last_checked TEXT,
+            image_url TEXT, image_urls TEXT, description TEXT, seller_name TEXT,
+            category_l1 TEXT, category_l2 TEXT
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS snapshots_insert (
             link TEXT PRIMARY KEY, price TEXT, price_numeric REAL, 
@@ -63,15 +71,43 @@ def parse_price_numeric(price_str):
     try: return float(f"{int_part}.{frac}")
     except ValueError: return None
 
+def normalize_posted_date(text):
+    """В snapshots.posted_date тип date: приводим к 'YYYY-MM-DD' или None.
+    Раньше туда попадали 'Сегодня', 'Дата не указана' и 'дд.мм.гггг' — из-за одной такой строки
+    падала вставка всей пачки снимков."""
+    if not text:
+        return None
+    t = str(text).strip()
+    m = re.match(r"^(\d{2})\.(\d{2})\.(\d{4})$", t)
+    if m:
+        try:
+            return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+        except ValueError:
+            return None
+    today = datetime.datetime.now(ZoneInfo("Europe/Berlin")).date()
+    if t.lower() in ("сегодня", "heute"):
+        return today.isoformat()
+    if t.lower() in ("вчера", "gestern"):
+        return (today - datetime.timedelta(days=1)).isoformat()
+    return None
+
 def record_listing(conn, item, existing_snapshot_links):
     now = datetime.datetime.now().isoformat(timespec="seconds")
     current_price_num = parse_price_numeric(item["price"])
     
     conn.execute("""
-        INSERT INTO listings (link, title, first_seen, last_checked) 
-        VALUES (?, ?, ?, ?) 
-        ON CONFLICT(link) DO UPDATE SET title=excluded.title, last_checked=excluded.last_checked
-    """, (item["link"], item["title"], now, now))
+        INSERT INTO listings (link, title, first_seen, last_checked, image_url, image_urls, description, seller_name, category_l1, category_l2)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(link) DO UPDATE SET
+            title=excluded.title, last_checked=excluded.last_checked,
+            image_url=excluded.image_url, image_urls=excluded.image_urls, description=excluded.description,
+            seller_name=excluded.seller_name, category_l1=excluded.category_l1, category_l2=excluded.category_l2
+    """, (
+        item["link"], item["title"], now, now,
+        item.get("image_url"), json.dumps(item.get("image_urls") or [], ensure_ascii=False),
+        item.get("description"), item.get("seller_name"),
+        item.get("category_l1"), item.get("category_l2"),
+    ))
     
     if item["link"] in existing_snapshot_links:
         conn.execute("""
@@ -116,8 +152,13 @@ def sync_to_supabase():
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT link, title, first_seen, last_checked FROM listings")
+        cursor.execute("SELECT link, title, first_seen, last_checked, image_url, image_urls, description, seller_name, category_l1, category_l2 FROM listings")
         listings = [dict(row) for row in cursor.fetchall()]
+        for row in listings:
+            try:
+                row["image_urls"] = json.loads(row["image_urls"]) if row.get("image_urls") else None
+            except Exception:
+                row["image_urls"] = None
         if listings:
             for i in range(0, len(listings), 500):
                 supabase.table('listings').upsert(listings[i:i+500], on_conflict='link').execute()
@@ -240,6 +281,40 @@ async def wait_for_user_url():
 # ============================================================
 # ПАРСЕР (Playwright)
 # ============================================================
+# JS: фото из галереи объявления, описание, продавец, хлебные крошки (категории)
+EXTRA_JS = """() => {
+  const abs = (u) => { try { return new URL(u, location.href).href; } catch (e) { return null; } };
+  const urls = [];
+  const push = (u) => { u = u && abs(u); if (u && /img\\.kleinanzeigen\\.de|ebayimg\\.com/.test(u)) urls.push(u); };
+  document.querySelectorAll('#viewad-product img, .galleryimage-element img, .galleryimage-large img, #viewad-image, #viewad-thumbnail-list img').forEach((img) => {
+    push(img.getAttribute('data-imgsrc')); push(img.getAttribute('data-src')); push(img.currentSrc); push(img.getAttribute('src'));
+  });
+  const og = document.querySelector("meta[property='og:image']");
+  if (og) push(og.content);
+  const desc = document.querySelector('#viewad-description-text');
+  const seller = document.querySelector('.userprofile-vip a, #viewad-contact .userprofile-vip');
+  const crumbs = Array.from(document.querySelectorAll('#vap-brdcrmb a, .breadcrumb a')).map((a) => a.textContent.trim()).filter(Boolean);
+  return { urls, description: desc ? desc.innerText.trim() : '', seller: seller ? seller.textContent.trim() : '', crumbs };
+}"""
+
+async def extract_extra(page):
+    """Возвращает (image_urls, description, seller_name, category_l1, category_l2). Ошибки не критичны."""
+    try:
+        data = await page.evaluate(EXTRA_JS)
+    except Exception:
+        return [], "", "", None, None
+    images, seen = [], set()
+    for u in data.get("urls") or []:
+        base = u.split("?")[0]
+        if base in seen:
+            continue
+        seen.add(base)
+        images.append(u)
+    crumbs = data.get("crumbs") or []
+    l1 = crumbs[1] if len(crumbs) > 1 else None
+    l2 = crumbs[2] if len(crumbs) > 2 else None
+    return images, data.get("description") or "", data.get("seller") or "", l1, l2
+
 async def get_listing_details(page, url, retries=2):
     for attempt in range(retries):
         try:
@@ -266,7 +341,7 @@ async def get_listing_details(page, url, retries=2):
                 if await title_el.count() > 0: title = (await title_el.inner_text()).strip()
             except Exception: pass
 
-            posted_date = "Дата не указана"
+            posted_date = None
             try:
                 m = re.search(r"(\d{2}\.\d{2}\.\d{4})", page_text)
                 if m: posted_date = m.group(1)
@@ -280,7 +355,17 @@ async def get_listing_details(page, url, retries=2):
                 if await price_el.count() > 0: price = (await price_el.inner_text()).strip()
             except Exception: pass
 
-            return {"title": title, "link": url, "views": views, "favorites": favorites, "posted_date": posted_date, "price": price}
+            posted_date = normalize_posted_date(posted_date)
+            image_urls, description, seller_name, category_l1, category_l2 = await extract_extra(page)
+
+            return {
+                "title": title, "link": url, "views": views, "favorites": favorites,
+                "posted_date": posted_date, "price": price,
+                "image_url": image_urls[0] if image_urls else None,
+                "image_urls": image_urls, "description": description or None,
+                "seller_name": seller_name or None,
+                "category_l1": category_l1, "category_l2": category_l2,
+            }
         except Exception:
             if attempt == retries - 1: return None
             await asyncio.sleep(2)
